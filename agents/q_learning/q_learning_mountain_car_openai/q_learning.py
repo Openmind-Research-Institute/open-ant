@@ -1,3 +1,5 @@
+import argparse
+import glob
 import json
 import os
 from datetime import datetime
@@ -35,6 +37,10 @@ def new_q_table(env):
         low=-2, high=0, size=(DISCRETE_OBSERVATION_SPACE_SIZE + [env.action_space.n]))
 
 
+def gamma_tag(gamma):
+    return f"{float(gamma):.2f}"
+
+
 def make_run_dir():
     date = datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs", f"q_learning_{date}")
@@ -70,7 +76,7 @@ def save_return_plot(returns_sim1, returns_sim2=None, gamma=None, show=False, ru
     ax.set_title(title)
     ax.legend()
     fig.tight_layout()
-    name = "q_learning_return.png" if gamma is None else f"q_learning_return_gamma{gamma}.png"
+    name = "q_learning_return.png" if gamma is None else f"q_learning_return_gamma{gamma_tag(gamma)}.png"
     path = os.path.join(run_dir, name)
     fig.savefig(path, dpi=150)
     print(f"saved {path}")
@@ -153,12 +159,64 @@ def train(env, gamma, episodes=EPISODES, q_table=None, label="sim", render_every
     return q_table, episode_returns
 
 
-def run_transfer(gamma, episodes=EPISODES, render_every=None, save_every=SAVE_EVERY, run_dir=None):
+def plot_run(run_dir, show=False):
+    """Plot every gamma saved in a run folder on one set of axes."""
+    sim1_paths = sorted(glob.glob(os.path.join(run_dir, "returns_sim1_gamma*.npy")))
+    if not sim1_paths:
+        raise FileNotFoundError(f"no returns in {run_dir}")
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+    window = 100
+    switch = None
+    for sim1_path in sim1_paths:
+        tag = os.path.basename(sim1_path)[len("returns_sim1_gamma"):-len(".npy")]
+        sim1 = np.load(sim1_path)
+        sim2_path = os.path.join(run_dir, f"returns_sim2_gamma{tag}.npy")
+        phases = [(sim1, 0)]
+        if os.path.exists(sim2_path):
+            phases.append((np.load(sim2_path), len(sim1)))
+        if switch is None:
+            switch = len(sim1)
+
+        color = None
+        for returns, offset in phases:
+            returns = np.asarray(returns, dtype=np.float64)
+            x = np.arange(offset, offset + len(returns))
+            if len(returns) >= window:
+                smoothed = np.convolve(returns, np.ones(window) / window, mode="valid")
+                line, = ax.plot(
+                    x[window - 1:], smoothed, color=color,
+                    label=f"gamma {tag}" if color is None else None,
+                )
+                color = line.get_color()
+            else:
+                line, = ax.plot(x, returns, color=color, label=f"gamma {tag}" if color is None else None)
+                color = line.get_color()
+
+    if switch is not None:
+        ax.axvline(switch, color="0.4", linestyle="--", label="load Q into sim 2")
+    ax.set_xlabel("episode")
+    ax.set_ylabel("return")
+    ax.set_title("Mountain Car Q-learning")
+    ax.legend()
+    fig.tight_layout()
+    path = os.path.join(run_dir, "q_learning_return_gammas.png")
+    fig.savefig(path, dpi=150)
+    print(f"saved {path}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    return path
+
+
+def run_transfer(gamma, episodes=EPISODES, render_every=None, save_every=SAVE_EVERY, run_dir=None, show=True):
     """Train in sim 1, save the Q-table, then keep learning in sim 2 with the same gamma."""
     if run_dir is None:
         run_dir = make_run_dir()
     os.makedirs(run_dir, exist_ok=True)
-    with open(os.path.join(run_dir, f"config_gamma{gamma}.json"), "w") as f:
+    tag = gamma_tag(gamma)
+    with open(os.path.join(run_dir, f"config_gamma{tag}.json"), "w") as f:
         json.dump({
             "gamma": gamma,
             "episodes": episodes,
@@ -182,9 +240,9 @@ def run_transfer(gamma, episodes=EPISODES, render_every=None, save_every=SAVE_EV
         save_every=save_every, on_checkpoint=checkpoint,
     )
 
-    q_path = os.path.join(run_dir, f"q_table_sim1_gamma{gamma}.npy")
+    q_path = os.path.join(run_dir, f"q_table_sim1_gamma{tag}.npy")
     np.save(q_path, q_table)
-    np.save(os.path.join(run_dir, f"returns_sim1_gamma{gamma}.npy"), np.asarray(returns_sim1))
+    np.save(os.path.join(run_dir, f"returns_sim1_gamma{tag}.npy"), np.asarray(returns_sim1))
     print(f"saved {q_path}")
 
     print(f"sim 2  gamma={gamma}  gravity={SIM2_GRAVITY}")
@@ -192,7 +250,7 @@ def run_transfer(gamma, episodes=EPISODES, render_every=None, save_every=SAVE_EV
     env_sim_2 = MountainCarEnv(force=SIM2_FORCE, gravity=SIM2_GRAVITY)
 
     def checkpoint_sim2(latest):
-        np.save(os.path.join(run_dir, f"returns_sim2_gamma{gamma}.npy"), np.asarray(latest))
+        np.save(os.path.join(run_dir, f"returns_sim2_gamma{tag}.npy"), np.asarray(latest))
         save_return_plot(returns_sim1, latest, gamma=gamma, run_dir=run_dir)
 
     # Sim 1 has already decayed epsilon to 0. Keep that, or the random actions
@@ -202,13 +260,21 @@ def run_transfer(gamma, episodes=EPISODES, render_every=None, save_every=SAVE_EV
         render_every=render_every, save_every=save_every, epsilon=0.0,
         on_checkpoint=checkpoint_sim2,
     )
-    np.save(os.path.join(run_dir, f"q_table_sim2_gamma{gamma}.npy"), q_table)
-    np.save(os.path.join(run_dir, f"returns_sim2_gamma{gamma}.npy"), np.asarray(returns_sim2))
-    save_return_plot(returns_sim1, returns_sim2, gamma=gamma, show=True, run_dir=run_dir)
+    np.save(os.path.join(run_dir, f"q_table_sim2_gamma{tag}.npy"), q_table)
+    np.save(os.path.join(run_dir, f"returns_sim2_gamma{tag}.npy"), np.asarray(returns_sim2))
+    save_return_plot(returns_sim1, returns_sim2, gamma=gamma, show=show, run_dir=run_dir)
     return q_table, returns_sim1, returns_sim2
 
 
 if __name__ == "__main__":
-    # One folder per launch. Call run_transfer again with another gamma to share that folder.
-    run_dir = make_run_dir()
-    run_transfer(gamma=0.95, run_dir=run_dir)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--gamma", type=float, default=0.95)
+    parser.add_argument("--run-dir", default=None)
+    parser.add_argument("--no-show", action="store_true")
+    parser.add_argument("--plot", metavar="RUN_DIR", default=None, help="plot every gamma already saved in this folder")
+    args = parser.parse_args()
+    if args.plot:
+        plot_run(args.plot, show=not args.no_show)
+    else:
+        run_dir = args.run_dir or make_run_dir()
+        run_transfer(gamma=args.gamma, run_dir=run_dir, show=not args.no_show)
